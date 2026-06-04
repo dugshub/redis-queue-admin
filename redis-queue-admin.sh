@@ -26,6 +26,8 @@
 #   clear <queue>           removeJobScheduler + obliterate(force)   [prompts]
 #   clear <queue> --soft    drain + clean failed (keeps the scheduler)
 #   clear <queue> --yes     skip the confirm prompt
+#   enqueue <queue> <jobName> <json>   inject ONE job (JSON payload)   [prompts]
+#   enqueue … --yes         skip the confirm prompt
 #   disconnect              close the tunnel
 #
 # Prereqs: run ./bootstrap.sh once.
@@ -37,7 +39,7 @@ CONFIG_DIR="${RQA_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/redis-queue-admi
 # ---- environment selection (optional leading token) ------------------------
 ENV="${RQA_ENV:-local}"
 case "${1:-}" in
-  tui|connect|up|disconnect|down|queues|list|ls|check|status|cli|clear|help|-h|--help|'') ;;
+  tui|connect|up|disconnect|down|queues|list|ls|check|status|cli|clear|enqueue|add|help|-h|--help|'') ;;
   *) ENV="$1"; shift ;;
 esac
 
@@ -237,6 +239,39 @@ clear_queue() {  # clear <queue> [--soft] [--yes]
     ' "$q" "$soft" )
 }
 
+enqueue_job() {  # enqueue <queue> <jobName> <json> [--yes]
+  local q="" jname="" payload="" yes=0 a
+  for a in "$@"; do
+    case "$a" in
+      --yes|-y)  yes=1 ;;
+      -*)        die "unknown flag: $a" ;;
+      *)         if [[ -z "$q" ]]; then q="$a"
+                 elif [[ -z "$jname" ]]; then jname="$a"
+                 elif [[ -z "$payload" ]]; then payload="$a"
+                 else die "unexpected arg: $a"; fi ;;
+    esac
+  done
+  [[ -z "$q" || -z "$jname" || -z "$payload" ]] \
+    && die "usage: redis-queue-admin [env] enqueue <queue> <jobName> '<json>' [--yes]"
+  echo "[$ENV] enqueue → queue='$q' job='$jname' payload=$payload"
+  if [[ "$ENV" != local && $yes != 1 ]]; then
+    read -r -p "Retype the queue name to confirm enqueue on $ENV: " confirm
+    [[ "$confirm" == "$q" ]] || die "aborted"
+  fi
+  ( cd "$TOOL_ROOT" && REDIS_HOST=127.0.0.1 REDIS_PORT="$LPORT" bun -e '
+      import { Queue } from "bullmq";
+      const [name, jobName, raw] = process.argv.slice(1);
+      let data;
+      try { data = JSON.parse(raw); }
+      catch (e) { console.error("✗ payload is not valid JSON:", e.message); process.exit(1); }
+      const q = new Queue(name, { connection: { host: process.env.REDIS_HOST, port: +process.env.REDIS_PORT } });
+      const job = await q.add(jobName, data);
+      console.log(`✓ enqueued ${name} id=${job.id}`);
+      await q.close();
+      process.exit(0);
+    ' "$q" "$jname" "$payload" )
+}
+
 run_tui() {
   command -v bun >/dev/null 2>&1 || die "bun is required for the TUI (https://bun.sh)"
   [[ -d "$TOOL_ROOT/node_modules/ink" ]] \
@@ -255,5 +290,6 @@ case "$cmd" in
   check|status)     ensure_tunnel && check "${1:-}" ;;
   cli)              ensure_tunnel && rc "$@" ;;
   clear)            ensure_tunnel && clear_queue "$@" ;;
+  enqueue|add)      ensure_tunnel && enqueue_job "$@" ;;
   help|-h|--help|*) usage ;;
 esac
